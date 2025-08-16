@@ -1,0 +1,551 @@
+import React, { useEffect, useMemo, useState } from "react";
+import { motion } from "framer-motion";
+import { Plus, Search, Download, FileText, Trash2, Filter, Calendar, Clock, Calculator, FileSpreadsheet, LogOut, LogIn, Edit3, History, CornerDownLeft } from "lucide-react";
+import * as XLSX from "xlsx";
+import jsPDF from "jspdf";
+import autoTable from "jspdf-autotable";
+
+/**
+ * Sand Transport Management System — Single-file React App (updated)
+ * New/updated features in this version:
+ * - Per-entry audit trail (Add/Edit/Delete/Rollback) and global audit log
+ * - Edit records (admin + supervisor) with detailed change logging
+ * - Rollback to previous versions from per-entry history
+ * - Supervisor restricted to today's date (date input disabled for supervisors)
+ * - Export actions recorded in global audit log
+ * - Delete works for admin and is logged in audit
+ * - Audit Report page with filters (admin only)
+ * - Persist records + auditLog + settings in LocalStorage
+ */
+
+const STORAGE_KEY = "sandTransportRecords_v2";
+const SETTINGS_KEY = "sandTransportSettings_v2";
+const AUDIT_KEY = "sandTransportAudit_v2";
+
+const VEHICLE_TYPES = ["JCB", "Tractor", "Truck", "Boat", "Lorry"];
+const DEFAULT_BUCKET_SIZE = 1.2;
+
+function nowDate() {
+  const d = new Date();
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd}`;
+}
+function nowTime() {
+  const d = new Date();
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mi = String(d.getMinutes()).padStart(2, "0");
+  return `${hh}:${mi}`;
+}
+
+const USERS = {
+  admin: { password: "admin123", role: "admin" },
+  supervisor: { password: "super123", role: "supervisor" },
+};
+
+export default function SandTransportManager() {
+  // Records: each record now includes an `audit` array and `enteredBy`
+  const [records, setRecords] = useState(() => {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      return raw ? JSON.parse(raw) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  const [settings, setSettings] = useState(() => {
+    try {
+      const raw = localStorage.getItem(SETTINGS_KEY);
+      return raw ? JSON.parse(raw) : { bucketSize: DEFAULT_BUCKET_SIZE };
+    } catch {
+      return { bucketSize: DEFAULT_BUCKET_SIZE };
+    }
+  });
+
+  const [auditLog, setAuditLog] = useState(() => {
+    try {
+      const raw = localStorage.getItem(AUDIT_KEY);
+      return raw ? JSON.parse(raw) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  useEffect(() => localStorage.setItem(STORAGE_KEY, JSON.stringify(records)), [records]);
+  useEffect(() => localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)), [settings]);
+  useEffect(() => localStorage.setItem(AUDIT_KEY, JSON.stringify(auditLog)), [auditLog]);
+
+  const [auth, setAuth] = useState({ user: null, role: null });
+  const [loginForm, setLoginForm] = useState({ username: "supervisor", password: "super123" });
+
+  const handleLogin = (e) => {
+    e.preventDefault();
+    const user = USERS[loginForm.username];
+    if (user && user.password === loginForm.password) {
+      setAuth({ user: loginForm.username, role: user.role });
+    } else {
+      alert("Invalid credentials. Try admin/admin123 or supervisor/super123");
+    }
+  };
+  const handleLogout = () => setAuth({ user: null, role: null });
+
+  // form state
+  const [form, setForm] = useState({
+    sNo: "",
+    date: nowDate(),
+    time: nowTime(),
+    vehicleNumber: "",
+    vehicleType: "Truck",
+    tons: "",
+    buckets: "",
+    driverName: "",
+    phoneNo: "",
+    ownerName: "",
+    billAmount: "",
+    withoutBillAmount: "",
+    remark: "",
+    supervisorName: "",
+  });
+
+  // edit modal state
+  const [editing, setEditing] = useState(null); // sNo of editing record
+  const [editValues, setEditValues] = useState(null);
+
+  // history modal state
+  const [historyFor, setHistoryFor] = useState(null); // record object
+
+  // audit report UI
+  const [showAuditReport, setShowAuditReport] = useState(false);
+  const [auditFilters, setAuditFilters] = useState({ user: "All", action: "All", from: "", to: "" });
+
+  // filters
+  const [query, setQuery] = useState({ text: "", vehicleType: "All", from: "", to: "" });
+  const [calc, setCalc] = useState({ capacityTons: "", bucketSize: String(settings.bucketSize || DEFAULT_BUCKET_SIZE), bucketsNeeded: "" });
+
+  const nextSNo = useMemo(() => {
+    const max = records.reduce((m, r) => Math.max(m, Number(r.sNo) || 0), 0);
+    return max + 1;
+  }, [records]);
+  useEffect(() => setForm((f) => ({ ...f, sNo: nextSNo })), [nextSNo]);
+
+  const filtered = useMemo(() => {
+    const text = query.text.trim().toLowerCase();
+    const from = query.from ? new Date(query.from) : null;
+    const to = query.to ? new Date(query.to) : null;
+    return records.filter((r) => {
+      const tmatch = !text || String(r.vehicleNumber).toLowerCase().includes(text) || String(r.driverName).toLowerCase().includes(text) || String(r.supervisorName).toLowerCase().includes(text);
+      const vmatch = query.vehicleType === "All" || r.vehicleType === query.vehicleType;
+      const d = new Date(r.date);
+      const dmatch = (!from || d >= from) && (!to || d <= to);
+      return tmatch && vmatch && dmatch;
+    });
+  }, [records, query]);
+
+  const totals = useMemo(() => {
+    const sum = (arr, key) => arr.reduce((acc, r) => acc + (Number(r[key]) || 0), 0);
+    return {
+      count: filtered.length,
+      tons: sum(filtered, "tons"),
+      buckets: sum(filtered, "buckets"),
+      bill: sum(filtered, "billAmount"),
+      withoutBill: sum(filtered, "withoutBillAmount"),
+      revenue: sum(filtered, "billAmount") + sum(filtered, "withoutBillAmount"),
+    };
+  }, [filtered]);
+
+  const todayTotals = useMemo(() => {
+    const todayStr = nowDate();
+    const todayRecs = records.filter((r) => r.date === todayStr);
+    const sum = (arr, key) => arr.reduce((acc, r) => acc + (Number(r[key]) || 0), 0);
+    return { count: todayRecs.length, tons: sum(todayRecs, "tons"), buckets: sum(todayRecs, "buckets"), revenue: sum(todayRecs, "billAmount") + sum(todayRecs, "withoutBillAmount") };
+  }, [records]);
+
+  const pushAudit = (action, details = {}) => {
+    const entry = { date: nowDate(), time: nowTime(), action, user: auth.user || "anonymous", ...details };
+    setAuditLog((prev) => [entry, ...prev]);
+  };
+
+  const addRecord = (e) => {
+    e && e.preventDefault();
+    // supervisors can only add for today
+    if (auth.role === "supervisor" && form.date !== nowDate()) {
+      alert("Supervisors can only add entries for today.");
+      setForm((f) => ({ ...f, date: nowDate() }));
+      return;
+    }
+    if (!form.vehicleNumber || !form.vehicleType) {
+      alert("Vehicle Number and Vehicle Type are required.");
+      return;
+    }
+
+    const newRec = {
+      sNo: form.sNo || nextSNo,
+      date: form.date || nowDate(),
+      time: form.time || nowTime(),
+      vehicleNumber: form.vehicleNumber.trim(),
+      vehicleType: form.vehicleType,
+      tons: Number(form.tons) || 0,
+      buckets: Number(form.buckets) || 0,
+      driverName: form.driverName.trim(),
+      phoneNo: form.phoneNo.trim(),
+      ownerName: form.ownerName.trim(),
+      billAmount: Number(form.billAmount) || 0,
+      withoutBillAmount: Number(form.withoutBillAmount) || 0,
+      remark: form.remark.trim(),
+      supervisorName: form.supervisorName.trim(),
+      enteredBy: auth.user || "unknown",
+      audit: [{ date: nowDate(), time: nowTime(), action: "Add", user: auth.user || "unknown", snapshot: {} }],
+    };
+
+    setRecords((prev) => [...prev, newRec]);
+    pushAudit("Add", { vehicleNumber: newRec.vehicleNumber, sNo: newRec.sNo });
+
+    setForm((f) => ({ ...f, sNo: nextSNo + 1, vehicleNumber: "", tons: "", buckets: "", driverName: "", phoneNo: "", ownerName: "", billAmount: "", withoutBillAmount: "", remark: "" }));
+  };
+
+  const startEdit = (rec) => {
+    setEditing(rec.sNo);
+    setEditValues({ ...rec });
+  };
+
+  const cancelEdit = () => {
+    setEditing(null);
+    setEditValues(null);
+  };
+
+  const saveEdit = () => {
+    if (!editing) return;
+    setRecords((prev) => {
+      return prev.map((r) => {
+        if (String(r.sNo) !== String(editing)) return r;
+        const old = { ...r };
+        const updated = { ...r, ...editValues };
+
+        // compute changes
+        const changes = Object.keys(editValues).reduce((acc, k) => {
+          if (k === "audit" || k === "enteredBy") return acc;
+          const oldVal = old[k];
+          const newVal = updated[k];
+          if (String(oldVal) !== String(newVal)) acc.push({ field: k, old: oldVal, new: newVal });
+          return acc;
+        }, []);
+
+        if (changes.length > 0) {
+          const auditEntry = { date: nowDate(), time: nowTime(), action: "Edit", user: auth.user || "unknown", changes, snapshot: { ...old } };
+          updated.audit = [auditEntry, ...(updated.audit || [])];
+          pushAudit("Edit", { vehicleNumber: updated.vehicleNumber, sNo: updated.sNo });
+        }
+
+        return updated;
+      });
+    });
+    setEditing(null);
+    setEditValues(null);
+  };
+
+  const deleteRecord = (sNo) => {
+    if (!window.confirm(`Delete record S.No ${sNo}?`)) return;
+    const rec = records.find((r) => String(r.sNo) === String(sNo));
+    setRecords((prev) => prev.filter((r) => String(r.sNo) !== String(sNo)));
+    pushAudit("Delete", { vehicleNumber: rec ? rec.vehicleNumber : "", sNo });
+  };
+
+  const rollbackTo = (rec, auditIndex) => {
+    // auditIndex is index in rec.audit of the chosen audit entry to rollback to (snapshot exists)
+    const entry = rec.audit[auditIndex];
+    if (!entry || !entry.snapshot) {
+      alert("No snapshot available to rollback to.");
+      return;
+    }
+    if (!window.confirm(`Rollback S.No ${rec.sNo} to snapshot from ${entry.date} ${entry.time}?`)) return;
+
+    setRecords((prev) => prev.map((r) => {
+      if (String(r.sNo) !== String(rec.sNo)) return r;
+      const snapshot = entry.snapshot; // previous full record state
+      const rolled = { ...r, ...snapshot };
+      // record this rollback in both record.audit and global audit
+      const auditEntry = { date: nowDate(), time: nowTime(), action: "Rollback", user: auth.user || "unknown", to: { date: entry.date, time: entry.time } };
+      rolled.audit = [auditEntry, ...(rolled.audit || [])];
+      return rolled;
+    }));
+
+    pushAudit("Rollback", { vehicleNumber: rec.vehicleNumber, sNo: rec.sNo, toDate: entry.date, toTime: entry.time });
+    setHistoryFor(null);
+  };
+
+  const exportExcel = () => {
+    const data = filtered.map((r) => ({
+      "S.No": r.sNo, Date: r.date, Time: r.time, "Vehicle Number": r.vehicleNumber, "Vehicle Type": r.vehicleType, Tons: r.tons, Buckets: r.buckets, "Driver Name": r.driverName, "Phone No": r.phoneNo, "Owner Name": r.ownerName, "Bill Amount": r.billAmount, "Without Bill Amount": r.withoutBillAmount, Remark: r.remark, "Supervisor Name": r.supervisorName, "Entered By": r.enteredBy
+    }));
+    const ws = XLSX.utils.json_to_sheet(data);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, "Records");
+    XLSX.writeFile(wb, `sand_transport_all_${nowDate()}.xlsx`);
+    pushAudit("Export", { type: "Excel", count: data.length });
+  };
+
+  const exportPDF = () => {
+    const doc = new jsPDF({ orientation: "landscape" });
+    doc.setFontSize(14);
+    doc.text("Sand Transport Report", 14, 14);
+    doc.setFontSize(10);
+    doc.text(`Export Date: ${nowDate()} ${nowTime()}`, 14, 20);
+
+    autoTable(doc, {
+      startY: 26,
+      head: [["S.No","Date","Time","Vehicle Number","Vehicle Type","Tons","Buckets","Driver Name","Phone No","Owner Name","Bill","Without Bill","Remark","Supervisor","Entered By"]],
+      body: filtered.map((r) => [r.sNo, r.date, r.time, r.vehicleNumber, r.vehicleType, r.tons, r.buckets, r.driverName, r.phoneNo, r.ownerName, r.billAmount, r.withoutBillAmount, r.remark, r.supervisorName, r.enteredBy]),
+      styles: { fontSize: 8 },
+      headStyles: { fillColor: [230,230,230] }
+    });
+
+    const y = doc.lastAutoTable.finalY + 6;
+    doc.text(`Totals → Tons: ${totals.tons.toFixed(2)} | Buckets: ${totals.buckets.toFixed(0)} | Revenue: ₹${totals.revenue.toFixed(2)}`, 14, y);
+    doc.save(`sand_transport_all_${nowDate()}.pdf`);
+    pushAudit("Export", { type: "PDF", count: filtered.length });
+  };
+
+  const applyCalcFromCapacity = () => {
+    const capacity = Number(calc.capacityTons);
+    const bucketSize = Number(calc.bucketSize) || Number(settings.bucketSize) || DEFAULT_BUCKET_SIZE;
+    if (!capacity || !bucketSize) { alert("Enter capacity (tons) and bucket size (tons/bucket)"); return; }
+    const bucketsNeeded = Math.ceil(capacity / bucketSize);
+    setCalc((c) => ({ ...c, bucketsNeeded: String(bucketsNeeded) }));
+    setForm((f) => ({ ...f, tons: capacity, buckets: bucketsNeeded }));
+  };
+  const applyCalcFromBuckets = () => { const buckets = Number(form.buckets); const bucketSize = Number(calc.bucketSize) || Number(settings.bucketSize) || DEFAULT_BUCKET_SIZE; if (!buckets || !bucketSize) return; const tons = buckets * bucketSize; setForm((f) => ({ ...f, tons: Number(tons.toFixed(2)) })); };
+  const saveBucketSize = () => { const size = Number(calc.bucketSize); if (!size || size <= 0) { alert("Bucket size must be a positive number"); return; } setSettings((s) => ({ ...s, bucketSize: size })); alert(`Saved bucket size: ${size} tons/bucket`); };
+
+  // Audit report filtering
+  const filteredAudit = useMemo(() => {
+    const txt = (a) => (auditFilters.user === "All" || a.user === auditFilters.user) && (auditFilters.action === "All" || a.action === auditFilters.action);
+    const from = auditFilters.from ? new Date(auditFilters.from) : null;
+    const to = auditFilters.to ? new Date(auditFilters.to) : null;
+    return auditLog.filter((a) => {
+      const d = new Date(a.date);
+      const dmatch = (!from || d >= from) && (!to || d <= to);
+      return txt(a) && dmatch;
+    });
+  }, [auditLog, auditFilters]);
+
+  // UI small component
+  const Stat = ({ label, value, icon: Icon }) => (
+    <motion.div layout className="p-4 bg-white rounded-2xl shadow-sm border flex items-center gap-3">
+      {Icon ? <Icon className="w-5 h-5" /> : null}
+      <div>
+        <div className="text-xs text-gray-500">{label}</div>
+        <div className="text-xl font-semibold">{value}</div>
+      </div>
+    </motion.div>
+  );
+
+  // Login screen
+  if (!auth.role) {
+    return (
+      <div className="min-h-screen bg-gray-50 flex items-center justify-center p-6">
+        <motion.div initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} className="w-full max-w-md bg-white rounded-2xl shadow p-6">
+          <div className="flex items-center gap-2 mb-4"><Calculator className="w-6 h-6" /><h1 className="text-xl font-bold">Sand Transport Management</h1></div>
+          <p className="text-gray-600 text-sm mb-4">Login as <b>supervisor/super123</b> or <b>admin/admin123</b></p>
+          <form onSubmit={handleLogin} className="space-y-3">
+            <div>
+              <label className="text-sm">Username</label>
+              <input value={loginForm.username} onChange={(e)=>setLoginForm({...loginForm, username:e.target.value})} className="w-full mt-1 rounded-xl border p-2" placeholder="supervisor" />
+            </div>
+            <div>
+              <label className="text-sm">Password</label>
+              <input type="password" value={loginForm.password} onChange={(e)=>setLoginForm({...loginForm, password:e.target.value})} className="w-full mt-1 rounded-xl border p-2" placeholder="••••••" />
+            </div>
+            <button type="submit" className="w-full flex items-center justify-center gap-2 rounded-xl bg-black text-white py-2"><LogIn className="w-4 h-4"/> Login</button>
+          </form>
+        </motion.div>
+      </div>
+    );
+  }
+
+  // Main UI
+  return (
+    <div className="min-h-screen bg-gray-50 p-4 md:p-6">
+      <div className="flex items-center justify-between gap-3 mb-4">
+        <div className="flex items-center gap-3"><Calculator className="w-6 h-6" /><h1 className="text-2xl font-bold">Sand Transport Management</h1><span className="text-xs px-2 py-1 rounded-full bg-gray-200">Role: {auth.role}</span></div>
+        <div className="flex items-center gap-2">
+          {auth.role === "admin" && (
+            <button onClick={()=>setShowAuditReport(v=>!v)} className="rounded-xl border px-3 py-2 bg-white">Audit Report</button>
+          )}
+          <button onClick={handleLogout} className="flex items-center gap-1 text-sm px-3 py-2 rounded-xl bg-white border shadow-sm"><LogOut className="w-4 h-4"/> Logout</button>
+        </div>
+      </div>
+
+      {/* Dashboard */}
+      <motion.div layout className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3 mb-6">
+        <Stat label="Today's Loads" value={todayTotals.count} icon={Calendar} />
+        <Stat label="Today's Tons" value={todayTotals.tons.toFixed(2)} icon={Clock} />
+        <Stat label="Today's Buckets" value={todayTotals.buckets.toFixed(0)} icon={Filter} />
+        <Stat label="Today's Revenue (₹)" value={todayTotals.revenue.toFixed(2)} icon={FileText} />
+      </motion.div>
+
+      {/* Controls Row */}
+      <div className="grid lg:grid-cols-3 gap-4 mb-6">
+        <motion.div layout className="bg-white rounded-2xl shadow-sm border p-4">
+          <div className="flex items-center gap-2 mb-3"><Search className="w-5 h-5" /><h2 className="font-semibold">Search & Filter</h2></div>
+          <div className="grid sm:grid-cols-2 gap-3">
+            <input className="rounded-xl border p-2" placeholder="Vehicle / Driver / Supervisor" value={query.text} onChange={(e)=>setQuery({...query, text:e.target.value})} />
+            <select className="rounded-xl border p-2" value={query.vehicleType} onChange={(e)=>setQuery({...query, vehicleType:e.target.value})}>
+              {["All", ...VEHICLE_TYPES].map((v)=> <option key={v} value={v}>{v}</option>)}
+            </select>
+            <div><label className="text-xs text-gray-500">From</label><input type="date" className="w-full rounded-xl border p-2" value={query.from} onChange={(e)=>setQuery({...query, from:e.target.value})} /></div>
+            <div><label className="text-xs text-gray-500">To</label><input type="date" className="w-full rounded-xl border p-2" value={query.to} onChange={(e)=>setQuery({...query, to:e.target.value})} /></div>
+          </div>
+
+          <div className="mt-3 grid grid-cols-2 gap-3">
+            {auth.role === "admin" && (<button onClick={exportExcel} className="flex items-center justify-center gap-2 rounded-xl border bg-white shadow-sm py-2"><FileSpreadsheet className="w-4 h-4"/> Export Excel</button>)}
+            {auth.role === "admin" && (<button onClick={exportPDF} className="flex items-center justify-center gap-2 rounded-xl border bg-white shadow-sm py-2"><Download className="w-4 h-4"/> Export PDF</button>)}
+          </div>
+        </motion.div>
+
+        <motion.div layout className="bg-white rounded-2xl shadow-sm border p-4">
+          <div className="flex items-center gap-2 mb-3"><Calculator className="w-5 h-5" /><h2 className="font-semibold">JCB Bucket Calculator</h2></div>
+          <div className="grid sm:grid-cols-3 gap-3">
+            <div><label className="text-xs text-gray-500">Lorry Capacity (tons)</label><input type="number" min="0" step="0.01" className="w-full rounded-xl border p-2" value={calc.capacityTons} onChange={(e)=>setCalc({...calc, capacityTons:e.target.value})} /></div>
+            <div><label className="text-xs text-gray-500">Bucket Size (tons/bucket)</label><input type="number" min="0" step="0.01" className="w-full rounded-xl border p-2" value={calc.bucketSize} onChange={(e)=>setCalc({...calc, bucketSize:e.target.value})} /></div>
+            <div><label className="text-xs text-gray-500">Buckets Needed</label><input readOnly className="w-full rounded-xl border p-2 bg-gray-50" value={calc.bucketsNeeded} /></div>
+          </div>
+          <div className="flex flex-wrap gap-2 mt-3"><button onClick={applyCalcFromCapacity} className="px-3 py-2 rounded-xl bg-black text-white">Apply to Form</button><button onClick={applyCalcFromBuckets} className="px-3 py-2 rounded-xl border">Update Tons from Buckets</button><button onClick={saveBucketSize} className="px-3 py-2 rounded-2xl border">Save Default Bucket Size</button><span className="text-xs text-gray-500">Current default: {settings.bucketSize} t/bucket</span></div>
+        </motion.div>
+
+        <motion.div layout className="bg-white rounded-2xl shadow-sm border p-4">
+          <div className="flex items-center gap-2 mb-3"><Calendar className="w-5 h-5" /><h2 className="font-semibold">Today Snapshot</h2></div>
+          <div className="grid grid-cols-2 gap-3"><Stat label="Records" value={todayTotals.count} /><Stat label="Tons" value={todayTotals.tons.toFixed(2)} /><Stat label="Buckets" value={todayTotals.buckets.toFixed(0)} /><Stat label="Revenue (₹)" value={todayTotals.revenue.toFixed(2)} /></div>
+        </motion.div>
+      </div>
+
+      {/* Entry Form */}
+      <motion.form layout onSubmit={addRecord} className="bg-white rounded-2xl shadow-sm border p-4 mb-6">
+        <div className="flex items-center justify-between mb-4"><div className="flex items-center gap-2"><Plus className="w-5 h-5" /><h2 className="font-semibold">Add Load Entry</h2></div><span className="text-xs text-gray-500">S.No auto: {nextSNo}</span></div>
+        <div className="grid md:grid-cols-4 sm:grid-cols-2 gap-3">
+          <div>
+            <label className="text-xs text-gray-500">Date</label>
+            <input type="date" className="w-full rounded-xl border p-2" value={form.date} onChange={(e)=>setForm({...form, date:e.target.value})} disabled={auth.role === "supervisor"} />
+          </div>
+          <div>
+            <label className="text-xs text-gray-500">Time</label>
+            <input type="time" className="w-full rounded-xl border p-2" value={form.time} onChange={(e)=>setForm({...form, time:e.target.value})} />
+          </div>
+          <div><label className="text-xs text-gray-500">Vehicle Number</label><input className="w-full rounded-xl border p-2" value={form.vehicleNumber} onChange={(e)=>setForm({...form, vehicleNumber:e.target.value})} placeholder="e.g., TS09AB1234"/></div>
+          <div><label className="text-xs text-gray-500">Vehicle Type</label><select className="w-full rounded-xl border p-2" value={form.vehicleType} onChange={(e)=>setForm({...form, vehicleType:e.target.value})}>{VEHICLE_TYPES.map((v)=>(<option key={v} value={v}>{v}</option>))}</select></div>
+
+          <div><label className="text-xs text-gray-500">Tons</label><input type="number" step="0.01" className="w-full rounded-xl border p-2" value={form.tons} onChange={(e)=>setForm({...form, tons:e.target.value})} /></div>
+          <div><label className="text-xs text-gray-500">Buckets</label><input type="number" className="w-full rounded-xl border p-2" value={form.buckets} onChange={(e)=>setForm({...form, buckets:e.target.value})} /></div>
+          <div><label className="text-xs text-gray-500">Driver Name</label><input className="w-full rounded-xl border p-2" value={form.driverName} onChange={(e)=>setForm({...form, driverName:e.target.value})} /></div>
+          <div><label className="text-xs text-gray-500">Phone No</label><input className="w-full rounded-xl border p-2" value={form.phoneNo} onChange={(e)=>setForm({...form, phoneNo:e.target.value})} placeholder="10-digit" /></div>
+
+          <div><label className="text-xs text-gray-500">Owner Name</label><input className="w-full rounded-xl border p-2" value={form.ownerName} onChange={(e)=>setForm({...form, ownerName:e.target.value})} /></div>
+          <div><label className="text-xs text-gray-500">Bill Amount (₹)</label><input type="number" step="0.01" className="w-full rounded-xl border p-2" value={form.billAmount} onChange={(e)=>setForm({...form, billAmount:e.target.value})} /></div>
+          <div><label className="text-xs text-gray-500">Without Bill Amount (₹)</label><input type="number" step="0.01" className="w-full rounded-xl border p-2" value={form.withoutBillAmount} onChange={(e)=>setForm({...form, withoutBillAmount:e.target.value})} /></div>
+          <div className="md:col-span-2"><label className="text-xs text-gray-500">Remark</label><input className="w-full rounded-xl border p-2" value={form.remark} onChange={(e)=>setForm({...form, remark:e.target.value})} /></div>
+          <div><label className="text-xs text-gray-500">Supervisor Name</label><input className="w-full rounded-xl border p-2" value={form.supervisorName} onChange={(e)=>setForm({...form, supervisorName:e.target.value})} /></div>
+        </div>
+        <div className="flex items-center justify-end gap-2 mt-4">
+          <button type="submit" className="flex items-center gap-2 px-4 py-2 rounded-xl bg-black text-white"><Plus className="w-4 h-4"/> Add Entry</button>
+        </div>
+      </motion.form>
+
+      {/* Totals Strip */}
+      <motion.div layout className="grid sm:grid-cols-2 lg:grid-cols-5 gap-3 mb-4"><Stat label="Filtered Records" value={totals.count} /><Stat label="Tons (filtered)" value={totals.tons.toFixed(2)} /><Stat label="Buckets (filtered)" value={totals.buckets.toFixed(0)} /><Stat label="Revenue (₹)" value={totals.revenue.toFixed(2)} /><Stat label="Without Bill (₹)" value={totals.withoutBill.toFixed(2)} /></motion.div>
+
+      {/* Records Table */}
+      <div className="bg-white rounded-2xl shadow-sm border overflow-x-auto">
+        <table className="min-w-full text-sm">
+          <thead className="bg-gray-100 text-gray-700"><tr>{["S.No","Date","Time","Vehicle Number","Vehicle Type","Tons","Buckets","Driver Name","Phone No","Owner Name","Bill Amount","Without Bill Amount","Remark","Supervisor Name","Entered By","Actions"].map((h)=>(<th key={h} className="px-3 py-2 text-left whitespace-nowrap">{h}</th>))}</tr></thead>
+          <tbody>
+            {filtered.length === 0 && (<tr><td colSpan={16} className="text-center text-gray-500 py-6">No records match filters.</td></tr>)}
+            {filtered.map((r)=> (
+              <tr key={r.sNo} className="border-t">
+                <td className="px-3 py-2">{r.sNo}</td>
+                <td className="px-3 py-2 whitespace-nowrap">{r.date}</td>
+                <td className="px-3 py-2 whitespace-nowrap">{r.time}</td>
+                <td className="px-3 py-2">{r.vehicleNumber}</td>
+                <td className="px-3 py-2">{r.vehicleType}</td>
+                <td className="px-3 py-2 text-right">{Number(r.tons).toFixed(2)}</td>
+                <td className="px-3 py-2 text-right">{Number(r.buckets).toFixed(0)}</td>
+                <td className="px-3 py-2">{r.driverName}</td>
+                <td className="px-3 py-2 whitespace-nowrap">{r.phoneNo}</td>
+                <td className="px-3 py-2">{r.ownerName}</td>
+                <td className="px-3 py-2 text-right">₹{Number(r.billAmount).toFixed(2)}</td>
+                <td className="px-3 py-2 text-right">₹{Number(r.withoutBillAmount).toFixed(2)}</td>
+                <td className="px-3 py-2">{r.remark}</td>
+                <td className="px-3 py-2">{r.supervisorName}</td>
+                <td className="px-3 py-2">{r.enteredBy}</td>
+                <td className="px-3 py-2 flex items-center gap-2">
+                  <button onClick={()=>startEdit(r)} className="flex items-center gap-1 text-blue-600 hover:text-blue-700"><Edit3 className="w-4 h-4"/> Edit</button>
+                  <button onClick={()=>setHistoryFor(r)} className="flex items-center gap-1 text-gray-600 hover:text-gray-700"><History className="w-4 h-4"/> History</button>
+                  {auth.role === "admin" && (<button onClick={()=>deleteRecord(r.sNo)} className="flex items-center gap-1 text-red-600 hover:text-red-700"><Trash2 className="w-4 h-4"/> Delete</button>)}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      {/* Edit Modal (simple inline) */}
+      {editing && editValues && (
+        <div className="fixed inset-0 bg-black/40 flex items-center justify-center p-4">
+          <div className="w-full max-w-2xl bg-white rounded-2xl p-4 shadow">
+            <div className="flex items-center justify-between mb-3"><h3 className="font-semibold">Edit S.No {editing}</h3><div className="flex gap-2"><button onClick={cancelEdit} className="px-3 py-1 rounded border">Cancel</button><button onClick={saveEdit} className="px-3 py-1 rounded bg-black text-white">Save</button></div></div>
+            <div className="grid md:grid-cols-4 sm:grid-cols-2 gap-3">
+              <div><label className="text-xs text-gray-500">Date</label><input type="date" className="w-full rounded-xl border p-2" value={editValues.date} onChange={(e)=>setEditValues({...editValues, date:e.target.value})} disabled={auth.role==="supervisor"} /></div>
+              <div><label className="text-xs text-gray-500">Time</label><input type="time" className="w-full rounded-xl border p-2" value={editValues.time} onChange={(e)=>setEditValues({...editValues, time:e.target.value})} /></div>
+              <div><label className="text-xs text-gray-500">Vehicle Number</label><input className="w-full rounded-xl border p-2" value={editValues.vehicleNumber} onChange={(e)=>setEditValues({...editValues, vehicleNumber:e.target.value})} /></div>
+              <div><label className="text-xs text-gray-500">Vehicle Type</label><select className="w-full rounded-xl border p-2" value={editValues.vehicleType} onChange={(e)=>setEditValues({...editValues, vehicleType:e.target.value})}>{VEHICLE_TYPES.map(v=>(<option key={v} value={v}>{v}</option>))}</select></div>
+              <div><label className="text-xs text-gray-500">Tons</label><input type="number" step="0.01" className="w-full rounded-xl border p-2" value={editValues.tons} onChange={(e)=>setEditValues({...editValues, tons:e.target.value})} /></div>
+              <div><label className="text-xs text-gray-500">Buckets</label><input type="number" className="w-full rounded-xl border p-2" value={editValues.buckets} onChange={(e)=>setEditValues({...editValues, buckets:e.target.value})} /></div>
+              <div><label className="text-xs text-gray-500">Driver Name</label><input className="w-full rounded-xl border p-2" value={editValues.driverName} onChange={(e)=>setEditValues({...editValues, driverName:e.target.value})} /></div>
+              <div><label className="text-xs text-gray-500">Phone No</label><input className="w-full rounded-xl border p-2" value={editValues.phoneNo} onChange={(e)=>setEditValues({...editValues, phoneNo:e.target.value})} /></div>
+              <div><label className="text-xs text-gray-500">Owner Name</label><input className="w-full rounded-xl border p-2" value={editValues.ownerName} onChange={(e)=>setEditValues({...editValues, ownerName:e.target.value})} /></div>
+              <div><label className="text-xs text-gray-500">Bill Amount</label><input type="number" step="0.01" className="w-full rounded-xl border p-2" value={editValues.billAmount} onChange={(e)=>setEditValues({...editValues, billAmount:e.target.value})} /></div>
+              <div><label className="text-xs text-gray-500">Without Bill Amount</label><input type="number" step="0.01" className="w-full rounded-xl border p-2" value={editValues.withoutBillAmount} onChange={(e)=>setEditValues({...editValues, withoutBillAmount:e.target.value})} /></div>
+              <div className="md:col-span-2"><label className="text-xs text-gray-500">Remark</label><input className="w-full rounded-xl border p-2" value={editValues.remark} onChange={(e)=>setEditValues({...editValues, remark:e.target.value})} /></div>
+              <div><label className="text-xs text-gray-500">Supervisor Name</label><input className="w-full rounded-xl border p-2" value={editValues.supervisorName} onChange={(e)=>setEditValues({...editValues, supervisorName:e.target.value})} /></div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* History Modal */}
+      {historyFor && (
+        <div className="fixed inset-0 bg-black/40 flex items-center justify-center p-4">
+          <div className="w-full max-w-2xl bg-white rounded-2xl p-4 shadow overflow-y-auto max-h-[80vh]">
+            <div className="flex items-center justify-between mb-3"><h3 className="font-semibold">History — S.No {historyFor.sNo}</h3><button onClick={()=>setHistoryFor(null)} className="px-3 py-1 rounded border">Close</button></div>
+            <div className="space-y-2">
+              {(historyFor.audit || []).map((a, idx)=> (
+                <div key={idx} className="p-2 border rounded">
+                  <div className="flex items-center justify-between"><div className="text-sm font-medium">{a.action} by {a.user}</div><div className="text-xs text-gray-500">{a.date} {a.time}</div></div>
+                  {a.action === "Edit" && a.changes && (<div className="mt-2 text-xs"><strong>Changes:</strong><ul className="list-disc pl-5">{a.changes.map((c,i)=>(<li key={i}>{c.field}: "{String(c.old)}" → "{String(c.new)}"</li>))}</ul></div>)}
+                  {a.snapshot && (<div className="mt-2 text-xs">Snapshot available for rollback.</div>)}
+                  {a.snapshot && (<div className="mt-2"><button onClick={()=>rollbackTo(historyFor, idx)} className="px-3 py-1 rounded bg-red-600 text-white">Rollback to this</button></div>)}
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Audit Report Panel (admin only) */}
+      {showAuditReport && auth.role === "admin" && (
+        <div className="fixed inset-0 bg-black/30 p-4 overflow-auto">
+          <div className="max-w-4xl mx-auto bg-white rounded-2xl p-4 shadow">
+            <div className="flex items-center justify-between mb-3"><h3 className="font-semibold">Audit Report</h3><div className="flex gap-2"><select value={auditFilters.user} onChange={(e)=>setAuditFilters({...auditFilters, user:e.target.value})} className="rounded border p-1"><option>All</option><option>admin</option><option>supervisor</option></select><select value={auditFilters.action} onChange={(e)=>setAuditFilters({...auditFilters, action:e.target.value})} className="rounded border p-1"><option>All</option><option>Add</option><option>Edit</option><option>Delete</option><option>Export</option><option>Rollback</option></select><input type="date" value={auditFilters.from} onChange={(e)=>setAuditFilters({...auditFilters, from:e.target.value})} className="rounded border p-1"/><input type="date" value={auditFilters.to} onChange={(e)=>setAuditFilters({...auditFilters, to:e.target.value})} className="rounded border p-1"/></div></div>
+            <div className="mb-3 flex gap-2"><button onClick={()=>{const ws=XLSX.utils.json_to_sheet(filteredAudit);const wb=XLSX.utils.book_new();XLSX.utils.book_append_sheet(wb,ws,'Audit');XLSX.writeFile(wb,`audit_${nowDate()}.xlsx`);pushAudit('Export',{type:'AuditExcel',count:filteredAudit.length})}} className="px-3 py-1 rounded border">Export Audit Excel</button><button onClick={()=>{const doc=new jsPDF({orientation:'landscape'});doc.text('Audit Report',14,14);autoTable(doc,{startY:20,head:[['Date','Time','Action','User','Vehicle','S.No']],body:filteredAudit.map(a=>[a.date,a.time,a.action,a.user,a.vehicleNumber||'',a.sNo||''])});doc.save(`audit_${nowDate()}.pdf`);pushAudit('Export',{type:'AuditPDF',count:filteredAudit.length})}} className="px-3 py-1 rounded border">Export Audit PDF</button></div>
+            <div className="overflow-auto max-h-[60vh] border rounded">
+              <table className="min-w-full text-sm"><thead className="bg-gray-100"><tr><th className="px-2 py-1">Date</th><th className="px-2 py-1">Time</th><th className="px-2 py-1">Action</th><th className="px-2 py-1">User</th><th className="px-2 py-1">Vehicle</th><th className="px-2 py-1">S.No</th></tr></thead><tbody>{filteredAudit.map((a,i)=>(<tr key={i} className="border-t"><td className="px-2 py-1">{a.date}</td><td className="px-2 py-1">{a.time}</td><td className="px-2 py-1">{a.action}</td><td className="px-2 py-1">{a.user}</td><td className="px-2 py-1">{a.vehicleNumber||''}</td><td className="px-2 py-1">{a.sNo||''}</td></tr>))}</tbody></table>
+            </div>
+            <div className="mt-3 text-right"><button onClick={()=>setShowAuditReport(false)} className="px-3 py-1 rounded border">Close</button></div>
+          </div>
+        </div>
+      )}
+
+      <div className="text-center text-xs text-gray-500 py-6">Made with ❤ — Local-only demo. Configure backend later for multi-user sync.</div>
+    </div>
+  );
+}
